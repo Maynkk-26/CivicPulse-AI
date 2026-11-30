@@ -1,7 +1,9 @@
 import json
+import logging
 import os
 from typing import Any
 
+from app.db import CitizenRequestRow, get_session, is_db_initialized, remove_session
 from app.models.schemas import (
     CitizenRequest,
     ExtractedEntities,
@@ -10,9 +12,11 @@ from app.models.schemas import (
     Region,
 )
 
+logger = logging.getLogger("civicpulse.data_loader")
+
 
 class DataLoader:
-    """Utility class to read synthetic seed datasets and maintain in-memory append-only state for demo signals."""
+    """Utility class to read synthetic seed datasets once into memory and persist ingested citizen requests."""
 
     def __init__(self, seed_dir: str | None = None):
         if seed_dir is None:
@@ -21,22 +25,38 @@ class DataLoader:
         else:
             self.seed_dir = seed_dir
         self._in_memory_requests: list[CitizenRequest] = []
+        self._regions_cache: list[Region] | None = None
+        self._indicators_cache: list[InfrastructureIndicator] | None = None
+        self._investments_cache: list[InvestmentProject] | None = None
+        self._seed_requests_cache: list[CitizenRequest] | None = None
 
     def _load_json(self, filename: str) -> list[dict[str, Any]]:
         file_path = os.path.abspath(os.path.join(self.seed_dir, filename))
         if not os.path.exists(file_path):
             return []
         try:
-            with open(file_path, "r", encoding="utf-8") as f:
+            with open(file_path, encoding="utf-8") as f:
                 return json.load(f)
         except Exception:  # noqa: BLE001
             return []
 
+    def load_seed_data(self) -> None:
+        """Load read-only seed JSON datasets into memory once at startup."""
+        self.get_regions()
+        self.get_infrastructure_indicators()
+        self.get_investment_projects()
+        self._get_seed_citizen_requests()
+
     def get_regions(self) -> list[Region]:
-        data = self._load_json("regions.json")
-        return [Region(**item) for item in data]
+        if self._regions_cache is None:
+            data = self._load_json("regions.json")
+            self._regions_cache = [Region(**item) for item in data]
+        return list(self._regions_cache)
 
     def get_infrastructure_indicators(self) -> list[InfrastructureIndicator]:
+        if self._indicators_cache is not None:
+            return list(self._indicators_cache)
+
         data = self._load_json("infrastructure_indicators.json")
         indicators = [InfrastructureIndicator(**item) for item in data]
         existing_keys = {(i.region_id, i.category.lower()) for i in indicators}
@@ -66,9 +86,13 @@ class DataLoader:
                             is_demo=True,
                         )
                     )
-        return indicators
+        self._indicators_cache = indicators
+        return list(self._indicators_cache)
 
     def get_investment_projects(self) -> list[InvestmentProject]:
+        if self._investments_cache is not None:
+            return list(self._investments_cache)
+
         data = self._load_json("investment_projects.json")
         investments = [InvestmentProject(**item) for item in data]
         existing_regions = {inv.region_id for inv in investments}
@@ -92,9 +116,13 @@ class DataLoader:
                         is_demo=True,
                     )
                 )
-        return investments
+        self._investments_cache = investments
+        return list(self._investments_cache)
 
-    def get_citizen_requests(self) -> list[CitizenRequest]:
+    def _get_seed_citizen_requests(self) -> list[CitizenRequest]:
+        if self._seed_requests_cache is not None:
+            return self._seed_requests_cache
+
         seed_data = self._load_json("citizen_requests.json")
         requests = [CitizenRequest(**item) for item in seed_data]
         existing_regions = {r.region_id for r in requests}
@@ -132,17 +160,61 @@ class DataLoader:
                         is_demo=True,
                     )
                 )
-        return self._in_memory_requests + requests
+        self._seed_requests_cache = requests
+        return self._seed_requests_cache
+
+    def get_citizen_requests(self) -> list[CitizenRequest]:
+        seed_requests = self._get_seed_citizen_requests()
+        if not is_db_initialized():
+            return self._in_memory_requests + seed_requests
+
+        session = get_session()
+        try:
+            rows = (
+                session.query(CitizenRequestRow)
+                .order_by(CitizenRequestRow.timestamp.desc())
+                .all()
+            )
+            persisted = [row.to_pydantic() for row in rows]
+        finally:
+            remove_session()
+        return persisted + seed_requests
 
     def add_citizen_request(self, request: CitizenRequest) -> None:
-        """Appends new citizen request to in-memory demo state statelessly."""
-        self._in_memory_requests.insert(0, request)
+        """Persists a new citizen request to SQLite (or in-memory if DB is uninitialized)."""
+        if not is_db_initialized():
+            self._in_memory_requests.insert(0, request)
+            return
+
+        session = get_session()
+        try:
+            session.add(CitizenRequestRow.from_pydantic(request))
+            session.commit()
+        except Exception:
+            session.rollback()
+            logger.error("Database operation failed while persisting citizen request.")
+            raise
+        finally:
+            remove_session()
 
     def reset_demo_state(self) -> int:
-        """Resets in-memory demo signals back to initial seed dataset state."""
-        count = len(self._in_memory_requests)
-        self._in_memory_requests.clear()
-        return count
+        """Resets persisted demo signals back to initial seed dataset state."""
+        if not is_db_initialized():
+            count = len(self._in_memory_requests)
+            self._in_memory_requests.clear()
+            return count
+
+        session = get_session()
+        try:
+            count = session.query(CitizenRequestRow).delete()
+            session.commit()
+            return count
+        except Exception:
+            session.rollback()
+            logger.error("Database operation failed while resetting demo state.")
+            raise
+        finally:
+            remove_session()
 
 
 data_loader = DataLoader()

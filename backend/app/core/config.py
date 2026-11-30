@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     GEMINI_MODEL_NAME: str = "gemini-2.5-flash"
 
     # Database
-    DATABASE_URL: str = "postgresql://civicpulse:civicpulse_secret@localhost:5432/civicpulse_db"
+    DATABASE_URL: str = "sqlite:///./data/civicpulse.db"
 
     model_config = SettingsConfigDict(
         env_file=".env",

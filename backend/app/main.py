@@ -22,7 +22,13 @@ async def lifespan(app: FastAPI):
     """Modern FastAPI Lifespan Handler for Startup and Shutdown Events."""
     logger.info(f"Starting CivicPulse AI Backend Service v{settings.VERSION} in [{settings.ENVIRONMENT}] mode.")
     logger.info(f"CORS Whitelist: {settings.cors_origins_list}")
+    from app.db import close_db, init_db
+    from app.services.data_loader import data_loader
+
+    init_db()
+    data_loader.load_seed_data()
     yield
+    close_db()
     logger.info("Shutting down CivicPulse AI Backend Service.")
 
 

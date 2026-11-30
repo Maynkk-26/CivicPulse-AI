@@ -1,8 +1,9 @@
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.core.security import validate_request_size
@@ -44,9 +45,7 @@ from app.services.data_loader import data_loader
 from app.services.demand_engine import demand_aggregation_service
 from app.services.demand_momentum import demand_momentum_engine
 from app.services.grievance_store import (
-    create_grievance,
     get_grievance,
-    get_grievance_by_request_id,
     list_grievances,
     update_grievance,
 )
@@ -69,17 +68,17 @@ async def health_check():
         "environment": settings.ENVIRONMENT,
         "ai_provider": "gemini" if ai_configured else "rule_based_fallback",
         "ai_status": "active" if ai_configured else "unconfigured_fallback",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
     }
 
 
 @router.post("/demo/reset", summary="Reset In-Memory Demonstration Signals")
-async def reset_demo_environment():
+def reset_demo_environment():
     cleared_count = data_loader.reset_demo_state()
     return {
         "success": True,
         "message": f"Demo environment successfully reset. Cleared {cleared_count} in-memory signals.",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
     }
 
 
@@ -104,7 +103,7 @@ async def get_region(region_id: str):
 
 @router.get("/citizen-requests", response_model=list[CitizenRequest], summary="List Citizen Demands with Filters")
 @router.get("/requests", response_model=list[CitizenRequest], summary="List Citizen Demands (Legacy Route)", include_in_schema=False)
-async def list_citizen_requests(
+def list_citizen_requests(
     region_id: str | None = Query(None, description="Filter by Region ID"),
     category: str | None = Query(None, description="Filter by Taxonomy Category"),
     source: str | None = Query(None, description="Filter by Input Source Channel"),
@@ -207,13 +206,13 @@ async def ingest_citizen_request(payload: CitizenRequestIngestInput):
         ),
         latitude=lat,
         longitude=lon,
-        timestamp=datetime.now(timezone.utc),
+        timestamp=datetime.now(UTC),
         confidence=ai_output.confidence,
         is_synthetic=False,
         is_demo=False,
     )
 
-    data_loader.add_citizen_request(new_request)
+    await run_in_threadpool(data_loader.add_citizen_request, new_request)
     return new_request
 
 
@@ -387,7 +386,7 @@ async def copilot_chat(payload: CopilotChatRequest):
     response_model=list[GrievanceRecord],
     summary="List All Grievance Records with Lifecycle Status",
 )
-async def list_grievance_records(
+def list_grievance_records(
     status_str: str | None = Query(None, alias="status", description="Filter by GrievanceStatusEnum value"),
     region_id: str | None = Query(None, description="Filter by Region ID"),
 ):
@@ -409,7 +408,7 @@ async def list_grievance_records(
     response_model=GrievanceRecord,
     summary="Get Single Grievance Record by ID",
 )
-async def get_grievance_record(grievance_id: str):
+def get_grievance_record(grievance_id: str):
     """Returns a single GrievanceRecord by its ID."""
     record = get_grievance(grievance_id)
     if not record:
@@ -426,7 +425,7 @@ async def get_grievance_record(grievance_id: str):
     status_code=status.HTTP_200_OK,
     summary="[Staff] Submit Resolution Evidence — Transition to RESOLVED_PENDING_VERIFICATION",
 )
-async def resolve_pending(
+def resolve_pending(
     grievance_id: str,
     payload: ResolvePendingInput,
     _: None = Depends(validate_request_size),
@@ -490,7 +489,7 @@ async def resolve_pending(
         resolution_notes=payload.resolution_notes,
         resolved_by_staff_id=payload.staff_id,
         resolved_by_staff_name=payload.staff_name,
-        resolution_submitted_at=datetime.now(timezone.utc),
+        resolution_submitted_at=datetime.now(UTC),
     )
     record.status = GrievanceStatusEnum.RESOLVED_PENDING_VERIFICATION
     updated = update_grievance(record)
@@ -521,7 +520,7 @@ async def verify_closure(
     When action='reject':
       Immediately transitions to REJECTED_REOPENED with citizen feedback attached.
     """
-    record = get_grievance(grievance_id)
+    record = await run_in_threadpool(get_grievance, grievance_id)
     if not record:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -551,7 +550,7 @@ async def verify_closure(
     if payload.action == "reject":
         record.status = GrievanceStatusEnum.REJECTED_REOPENED
         record.citizen_feedback = payload.citizen_feedback or "Citizen rejected the resolution without additional feedback."
-        update_grievance(record)
+        await run_in_threadpool(update_grievance, record)
         return ClosureVerificationResult(
             success=True,
             grievance_id=grievance_id,
@@ -572,7 +571,7 @@ async def verify_closure(
     if validation.is_suspicious:
         # AI detected a likely fake closure — hold for citizen review
         record.status = GrievanceStatusEnum.SUSPICIOUS_CLOSURE
-        update_grievance(record)
+        await run_in_threadpool(update_grievance, record)
         return ClosureVerificationResult(
             success=True,
             grievance_id=grievance_id,
@@ -589,9 +588,9 @@ async def verify_closure(
 
     # AI validated — mark as permanently closed
     record.status = GrievanceStatusEnum.VERIFIED_CLOSED
-    record.verified_at = datetime.now(timezone.utc)
+    record.verified_at = datetime.now(UTC)
     record.citizen_feedback = payload.citizen_feedback
-    update_grievance(record)
+    await run_in_threadpool(update_grievance, record)
 
     return ClosureVerificationResult(
         success=True,
